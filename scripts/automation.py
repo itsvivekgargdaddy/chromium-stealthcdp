@@ -15,7 +15,9 @@ import time
 import urllib.error
 import urllib.request
 
-REPOSITORY = 'CochranResearchGroup/chromium-stealthcdp'
+from automation_profiles import BUILD_PROFILES, available_memory_kib, select_profile
+
+REPOSITORY = 'CochranResearchGroup/chromiumQ'
 STABLE_URL = 'https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Linux&num=1'
 class AwaitingChecks(RuntimeError):
     pass
@@ -68,7 +70,18 @@ def patch_digest(repo):
 
 
 def target_id(target):
-    return f'{target["version"]}-{target["approved_patch_queue_sha256"][:16]}'
+    from automation_pipeline import build_recipe_sha256
+    recipe = target.get('build_recipe_sha256', build_recipe_sha256())
+    return f'{target["version"]}-{target["approved_patch_queue_sha256"][:16]}-{recipe[:16]}'
+
+
+def require_release_qualification(context):
+    from automation_pipeline import build_recipe_sha256
+    recipe = build_recipe_sha256()
+    proof = context.get('distribution_qualification', {})
+    if (context.get('build_recipe_sha256') != recipe or proof.get('success') is not True
+            or proof.get('build_recipe_sha256') != recipe):
+        raise RuntimeError('Codec distribution qualification required before release effects')
 
 
 def discover(fetch=None):
@@ -92,13 +105,12 @@ def discover(fetch=None):
     return {'version': version, 'upstream_revision': revision}
 
 
-def headroom(path, meminfo='/proc/meminfo'):
-    memory = dict((k.rstrip(':'), int(v)) for k, v, *_ in
-                  (line.split() for line in Path(meminfo).read_text().splitlines()))
+def headroom(path, meminfo='/proc/meminfo', *, memory_gib):
+    available = available_memory_kib(Path(meminfo))
     free = shutil.disk_usage(path).free
     # Leave workstation memory outside the enforced service ceiling.
-    return {'ready': free >= 200 * 1024**3 and memory['MemAvailable'] >= 32 * 1024**2,
-            'free_disk_bytes': free, 'available_memory_bytes': memory['MemAvailable'] * 1024}
+    return {'ready': free >= 200 * 1024**3 and available >= memory_gib * 1024**2,
+            'free_disk_bytes': free, 'available_memory_bytes': available * 1024}
 
 
 class GitHub:
@@ -145,6 +157,7 @@ class GitHub:
 
     def integrate(self, ctx, run):
         """Reconcile a deterministic source branch/PR; merge through normal protections."""
+        require_release_qualification(ctx)
         repo = Path(ctx['patchset_repo'])
         if command(['git', 'remote', 'get-url', 'origin'], cwd=repo) != f'https://github.com/{self.repo}.git':
             raise RuntimeError('source publication remote is outside approved repository')
@@ -153,7 +166,7 @@ class GitHub:
         branch = f'automation/stable-{run["id"]}'
         # Only curated qualification evidence belongs in source/public output.
         destination = repo / 'docs/releases' / f'{run["id"]}.json'
-        summary = {k: ctx[k] for k in ('version', 'upstream_revision', 'patch_queue_sha256')}
+        summary = {k: ctx[k] for k in ('version', 'upstream_revision', 'patch_queue_sha256', 'build_recipe_sha256', 'gn_args_sha256')}
         summary.update(executable_sha256=load(Path(ctx['artifact']) / 'manifest.json')['executable']['sha256'],
                        qualification='passed', retained_regression='LineBreakerTest.*')
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -188,13 +201,12 @@ class GitHub:
         if pr['state'] != 'MERGED':
             if pr['state'] != 'OPEN':
                 raise RuntimeError('routine PR closed without merging')
-            self.api(f'statuses/{head}', 'POST', {'state': 'success', 'context': 'stealthcdp/qualification',
-                                               'description': 'Pinned local candidate qualification passed'})
-            statuses = self.api(f'commits/{head}/status')
-            checks = self.api(f'commits/{head}/check-runs')
-            if statuses['state'] != 'success' or any(c['status'] != 'completed' or c['conclusion'] not in
-                    ('success', 'neutral', 'skipped') for c in checks['check_runs']):
-                raise AwaitingChecks('PR checks pending or failed; preserve candidate for reconciliation')
+            status = self.api(f'statuses/{head}', 'POST', {'state': 'success', 'context': 'stealthcdp/qualification',
+                                                       'description': 'Pinned local candidate qualification passed'})
+            # Operator cost policy uses local qualification; never request or
+            # wait for paid hosted Actions. Forge merge protection still applies.
+            if status.get('state') != 'success':
+                raise AwaitingChecks('Local qualification status not confirmed')
             self.gh('pr', 'merge', str(pr['number']), '--repo', self.repo, '--merge', '--match-head-commit', head)
         merged = json.loads(self.gh('pr', 'view', str(pr['number']), '--repo', self.repo,
                                    '--json', 'state,mergeCommit,headRefOid'))
@@ -207,10 +219,17 @@ class GitHub:
         return {'pr': pr['number'], 'source_commit': sha}
 
     def publish(self, ctx, integrated):
-        tag = f'v{ctx["version"]}-stealthcdp.{ctx["patch_queue_sha256"][:12]}'
+        require_release_qualification(ctx)
+        tag = f'v{ctx["version"]}-chromiumq.{ctx["patch_queue_sha256"][:12]}.build.{ctx["build_recipe_sha256"][:12]}'
         repo = Path(ctx['patchset_repo'])
         if command(['git', 'remote', 'get-url', 'origin'], cwd=repo) != f'https://github.com/{self.repo}.git':
             raise RuntimeError('source publication remote is outside approved repository')
+        assets = [Path(p) for p in ctx['packages']]
+        if any(ctx.get('package_sha256', {}).get(str(p)) != digest(p) for p in assets):
+            raise RuntimeError('qualified package identity changed')
+        expected = {p.name: digest(p) for p in assets}
+        if len(expected) != len(assets):
+            raise RuntimeError('duplicate asset names')
         remote = command(['git', 'ls-remote', 'origin', f'refs/tags/{tag}'], cwd=repo)
         if remote and remote.split()[0] != integrated['source_commit']:
             raise RuntimeError('immutable release tag mismatch')
@@ -219,19 +238,13 @@ class GitHub:
         # Release lookup via listing distinguishes absence from auth/network failure.
         releases = self.api('releases?per_page=100')
         found = next((r for r in releases if r['tag_name'] == tag), None)
-        assets = [Path(p) for p in ctx['packages']]
-        if any(ctx.get('package_sha256', {}).get(str(p)) != digest(p) for p in assets):
-            raise RuntimeError('qualified package identity changed')
-        expected = {p.name: digest(p) for p in assets}
-        if len(expected) != len(assets):
-            raise RuntimeError('duplicate asset names')
         if not found:
             notes = repo.parent / 'release-notes.md'
             notes.write_text(f'Production Linux Stable {ctx["version"]} with the approved StealthCDP patch queue.\n\n'
                              'Official non-testing Chromium build; retained Blink regressions, active CDP '
                              'webdriver=false and isolated Agent Browser acceptance passed.\n')
             self.gh('release', 'create', tag, '--repo', self.repo, '--verify-tag', '--draft',
-                    '--title', f'Chromium StealthCDP {ctx["version"]}', '--notes-file', str(notes))
+                    '--title', f'chromiumQ {ctx["version"]}', '--notes-file', str(notes))
             found = next(r for r in self.api('releases?per_page=100') if r['tag_name'] == tag)
         existing = {a['name']: a for a in found['assets']}
         for asset in assets:
@@ -259,8 +272,9 @@ class GitHub:
 
 
 class Controller:
-    def __init__(self, config, github=None, discover_fn=discover, pipeline_factory=None, deploy_fn=None):
+    def __init__(self, config, github=None, discover_fn=discover, pipeline_factory=None, deploy_fn=None, build_profile=None):
         self.config = config
+        self.build_profile_name = build_profile or config.get('build_profile', 'standard')
         self.root = Path(config['state_dir'])
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.github = github or GitHub()
@@ -293,7 +307,7 @@ class Controller:
     def maintain(self):
         """Cleanup failure must never undo a committed deployment verdict."""
         from automation_retention import maintain
-        installed_root = Path(self.config.get('installed_root', str(Path.home() / '.local/share/chromium-stealthcdp')))
+        installed_root = Path(self.config.get('installed_root', str(Path.home() / '.local/share/chromiumQ')))
         try:
             result = maintain(self.root, installed_root) if installed_root.exists() else {'skipped': 'installed root absent'}
         except Exception as exc:
@@ -335,12 +349,16 @@ class Controller:
             target = self.discover()
             target['approved_patch_queue_sha256'] = patch_digest(queue_repo)
             target['patch_queue_sha256'] = target['approved_patch_queue_sha256']
+            from automation_pipeline import build_recipe_sha256
+            target['build_recipe_sha256'] = build_recipe_sha256()
             target['run_id'] = target_id(target)
             pending = self.root / 'pending.json'
             pending.unlink(missing_ok=True)  # discovery coalesces all waiting triggers to latest
             active = load(self.root / 'active.json', {})
             run = load(self.root / 'runs' / active.get('id', '_') / 'run.json', {})
             if run and run['state'] not in TERMINAL:
+                if run.get('target', {}).get('build_recipe_sha256') != target['build_recipe_sha256']:
+                    raise RuntimeError('Active run build recipe changed; preserve and reconcile original run')
                 atomic_json(pending, target)
             else:
                 run_path = self.root / 'runs' / target['run_id'] / 'run.json'
@@ -348,7 +366,7 @@ class Controller:
                 if prior and prior['state'] in ('failed', 'rolled_back') and not requeue:
                     return {'state': 'stopped', 'id': prior['id'], 'reason': 'explicit requeue or changed input required'}
                 baseline = load(self.root / 'baseline.json', {})
-                if (baseline.get('version'), baseline.get('patch_queue_sha256')) == (target['version'], target['approved_patch_queue_sha256']):
+                if (baseline.get('version'), baseline.get('patch_queue_sha256'), baseline.get('build_recipe_sha256')) == (target['version'], target['approved_patch_queue_sha256'], target['build_recipe_sha256']):
                     result = {'state': 'unchanged', 'target': target, 'checked_at': time.time()}
                     atomic_json(self.root / 'last-check.json', result)
                     return result
@@ -367,7 +385,12 @@ class Controller:
                 self.save(run)
             try:
                 if run['stage'] == 'prepare':
-                    budget = headroom(self.root)
+                    profile_name = self.build_profile_name
+                    if profile_name == 'auto':
+                        profile_name = select_profile(profile_name, available_memory_kib(Path('/proc/meminfo')))
+                    profile = BUILD_PROFILES[profile_name]
+                    budget = headroom(self.root, memory_gib=profile.memory_gib)
+                    run['build_profile'] = profile_name
                     run['headroom'] = budget
                     if not budget['ready']:
                         run['state'] = 'deferred'
@@ -378,11 +401,15 @@ class Controller:
                     factory = self.pipeline_factory or CandidatePipeline
                     pipeline = factory(PipelineConfig(repo=repo, managed_root=self.root / 'builds',
                                                        depot_tools=Path(self.config['depot_tools']),
-                                                       agent_browser=self.config.get('agent_browser', 'agent-browser')))
+                                                       agent_browser=self.config.get('agent_browser', 'agent-browser'),
+                                                       jobs=profile.jobs,
+                                                       command_timeout=profile.hours * 3600))
                     run['context'] = pipeline.run(run['target'])
                     run['context']['patchset_repo'] = run['context']['patchset']
                     run['stage'] = 'integrate'
                     self.save(run)
+                if run['stage'] in ('integrate', 'publish', 'deploy'):
+                    require_release_qualification(run['context'])
                 if run['stage'] == 'integrate':
                     run['integration'] = self.github.integrate(run['context'], run)
                     run['stage'] = 'publish'
@@ -399,6 +426,7 @@ class Controller:
                     run['stage'], run['state'] = 'complete', 'complete'
                     atomic_json(self.root / 'baseline.json', {
                         'version': run['target']['version'], 'patch_queue_sha256': run['context']['patch_queue_sha256'],
+                        'build_recipe_sha256': run['target']['build_recipe_sha256'],
                         'publication': run['publication'], 'deployment': run['deployment'], 'run_id': run['id']})
                     self.save(run)
                     # The committed deployment and baseline are durable before cleanup.
@@ -459,7 +487,10 @@ def adopt(config, artifact):
     if actual != f'Chromium {version}':
         raise RuntimeError('baseline version/branding mismatch')
     GitHub().preflight()
-    tag = f'v{version}-stealthcdp.{manifest["patchset"]["patchQueueSha256"][:12]}'
+    release_identity = 'chromiumq' if manifest.get('schema') == 'chromiumQ.artifact.v1' else 'stealthcdp'
+    tag = f'v{version}-{release_identity}.{manifest["patchset"]["patchQueueSha256"][:12]}'
+    if manifest.get('buildRecipeSha256'):
+        tag += '.build.' + manifest['buildRecipeSha256'][:12]
     release = GitHub().api(f'releases/tags/{tag}')
     remote_manifest = next((a for a in release['assets'] if a['name'] == 'manifest.json'), None)
     if release['draft'] or release['prerelease'] or not remote_manifest or remote_manifest.get('digest') != f'sha256:{digest(Path(artifact)/"manifest.json")}':
@@ -469,6 +500,7 @@ def adopt(config, artifact):
                                        agent_browser=config.get('agent_browser', 'agent-browser'))
     atomic_json(root / 'baseline-acceptance.json', acceptance)
     result = {'version': version, 'patch_queue_sha256': manifest['patchset']['patchQueueSha256'],
+              'build_recipe_sha256': manifest.get('buildRecipeSha256'),
               'artifact': str(Path(artifact).resolve()), 'acceptance': acceptance, 'adopted_at': time.time(),
               'publication': {'tag': tag, 'url': release['html_url']}}
     atomic_json(root / 'baseline.json', result)
@@ -481,6 +513,7 @@ def main():
     sub = parser.add_subparsers(dest='action', required=True)
     run = sub.add_parser('run')
     run.add_argument('--requeue', action='store_true')
+    run.add_argument('--build-profile', choices=BUILD_PROFILES)
     sub.add_parser('status')
     sub.add_parser('cleanup')
     baseline = sub.add_parser('adopt')
@@ -504,7 +537,7 @@ def main():
             atomic_json(Path(config['state_dir']) / 'invocation.json',
                         {'started_at': time.time(), 'id': os.environ.get('INVOCATION_ID')})
             announce(config, {'state': 'unchanged'})
-            controller = Controller(config)
+            controller = Controller(config, build_profile=args.build_profile)
             result = controller.run(args.requeue)
             announce(config, result)
             if (controller.root / 'pending.json').exists() and result.get('state') in TERMINAL:
