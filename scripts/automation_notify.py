@@ -17,7 +17,7 @@ QUIET = {'unchanged', 'coalesced', 'active'}
 def message(outcome):
     state = outcome.get('state', 'failed')
     version = outcome.get('target', {}).get('version', '')
-    title = f'Chromium StealthCDP {version}'.strip()
+    title = f'chromiumQ {version}'.strip()
     labels = {'complete': 'upgrade succeeded', 'failed': 'upgrade failed',
               'rolled_back': 'upgrade failed; previous activation restored',
               'deferred': 'upgrade deferred: insufficient workstation resources',
@@ -28,14 +28,16 @@ def message(outcome):
     if outcome.get('stage'):
         text += f' Stage: {outcome["stage"]}.'
     publication = outcome.get('publication', {})
-    if publication.get('url', '').startswith('https://github.com/CochranResearchGroup/chromium-stealthcdp/releases/'):
+    if publication.get('url', '').startswith((
+            'https://github.com/CochranResearchGroup/chromiumQ/releases/',
+            'https://github.com/CochranResearchGroup/chromium-stealthcdp/releases/')):
         text += '\n' + publication['url']
     if state == 'complete':
         text += '\nNew launches use the verified build. Existing sessions continue normally.'
     elif state != 'test':
         text += '\nDetails are in the local updater receipts and GitHub failure issue, when available.'
     else:
-        text += '\nFuture upgrade successes and failures will be sent here. Unchanged daily checks stay quiet.'
+        text += '\nFuture upgrade successes and failures will be sent here. Unchanged weekly checks stay quiet.'
     return text
 
 

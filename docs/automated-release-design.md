@@ -1,4 +1,4 @@
-# Chromium StealthCDP automated releases
+# chromiumQ automated releases
 
 Status: approved by the operator on 2026-10-22; implementation in Plan 0006.
 
@@ -7,7 +7,7 @@ describes the approved automation contract; Plan 0006 records delivery evidence.
 
 ## Outcome
 
-Keep the approved Chromium StealthCDP build current with Linux x86_64 production
+Keep the approved chromiumQ build current with Linux x86_64 production
 Stable, automatically qualify and publish routine updates, and deploy them to
 this user's workstation and Agent Browser. The browser remains available by
 the terminal command, desktop browser choice and Agent Browser's
@@ -20,9 +20,9 @@ users or machines.
 
 ## Routine update
 
-1. Check the official Linux Stable identity daily at **03:00 America/Chicago**,
+1. Check the official Linux Stable identity weekly on **Sunday at 03:00 America/Chicago**,
    catching up once after workstation unavailability. Support a manual trigger.
-   An unchanged upstream version and approved patch queue produce no rebuild or
+   An unchanged upstream version, approved patch queue and build recipe produce no rebuild or
    duplicate publication.
 2. Permit one pinned run at a time. Coalesce additional triggers into the newest
    pending target; finish the current pinned run before starting that target.
@@ -32,10 +32,12 @@ users or machines.
    patch queue and review the resulting source delta. A conflict is a repair
    case, not a routine update.
 4. Build normal Chromium with the accepted official release configuration and
-   explicit non-testing branding. Stage in a candidate root without changing
+   explicit non-testing Chromium branding and H264/AAC codec settings. Query
+   resolved codec/branding GN values before compilation. Stage in a candidate root without changing
    the installed/current release.
 5. Require exact tag/version and provenance, clean patch replay, matching build
-   configuration and optimization profiles, focused regressions for every
+   configuration/recipe identity and optimization profiles, actual H264/AAC/WebM
+   decoding, distribution metadata qualification, focused regressions for every
    retained repair, active-CDP smoke with `navigator.webdriver=false`, package
    hash/provenance checks and an isolated Agent Browser acceptance check.
    For the currently retained Blink repair this includes its exact regression
@@ -61,12 +63,18 @@ runtime output.
 
 ## Workstation budget and retention
 
+At each scheduled or manual trigger, automatic mode chooses the fastest profile
+whose memory floor fits current available memory. Below 16 GiB the conservative
+worker can still recover or resume qualified work. New preparation defers at
+its admission check while memory is below the floor. The selected systemd
+worker enforces that profile for the whole run.
+
 | Control | Accepted limit |
 | --- | --- |
-| Parallel compilation | Eight jobs |
-| CPU | Eight CPU-equivalents, low priority |
-| Memory | 32 GiB ceiling |
-| Run duration | Twelve hours |
+| Parallel compilation and dependency sync | Two conservative, eight standard |
+| CPU | Two conservative, eight standard. Low priority in both |
+| Memory | 16 GiB conservative, 32 GiB standard. No swap in either |
+| Run duration | 36 hours conservative, 12 hours standard |
 | Free-disk reserve | 200 GiB |
 | I/O | Low priority |
 | Local good installed releases | Active, previous and one additional release |
